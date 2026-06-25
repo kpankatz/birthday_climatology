@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+ #!/usr/bin/env python3
 """
 climatology_on_given_day.py
 
@@ -10,12 +10,12 @@ tmean (i.e. the average of each year's daily tmax/tmin/tmean).
 Requires: pip install meteostat --break-system-packages
 
 Usage (CLI):
-    python3 climatology_on_given_day.py --lat 50.1109 --lon 8.6821 --date 24.06
-    python3 climatology_on_given_day.py --lat 50.1109 --lon 8.6821 --date 24.06 --debug
+    python3 climatology_on_given_day.py --lat 50.1109 --lon 8.6821 --date 24.06.
+    python3 climatology_on_given_day.py --lat 50.1109 --lon 8.6821 --date 24.06. --debug
 
 As a module:
     from climatology_on_given_day import get_climatology
-    result = get_climatology(50.1109, 8.6821, "24.06")
+    result = get_climatology(50.1109, 8.6821, "24.06.")
 """
 
 import argparse
@@ -126,17 +126,33 @@ def _daily_temps_for_year(station_id: str, year: int, day: int, month: int) -> d
     }
 
 
-def get_climatology(lat: float, lon: float, date: str) -> dict:
+def get_climatology(
+    date: str,
+    lat: float | None = None,
+    lon: float | None = None,
+    station_id: str | None = None,
+    start_year: int | None = None,
+    end_year: int | None = None,
+) -> dict:
     """
     Compute the climatological tmax/tmin/tmean for a given day.month
-    across all years available for the nearest station.
+    across all years available for a station.
+
+    Provide either (lat, lon) to look up the nearest station, or
+    station_id directly to skip that lookup.
 
     Parameters
     ----------
-    lat, lon : float
-        Coordinates of the station / nearest gridpoint.
     date : str
-        Day and month in 'DD.MM' format, e.g. '24.06'.
+        Day and month in 'DD.MM' or 'DD.MM.' format, e.g. '24.06' or '24.06.'.
+    lat, lon : float, optional
+        Coordinates used to look up the nearest station. Ignored if station_id is given.
+    station_id : str, optional
+        A meteostat station ID to query directly, bypassing the lat/lon lookup.
+    start_year, end_year : int, optional
+        Restrict the year range instead of auto-detecting it from the
+        station's inventory. Useful for quick tests (e.g. last 10 years)
+        instead of sweeping the full historical record.
 
     Returns
     -------
@@ -144,23 +160,41 @@ def get_climatology(lat: float, lon: float, date: str) -> dict:
     n_years, tmax, tmin, tmean, years
     (years -> list of per-year dicts that went into the average)
     """
+    date = date.strip().rstrip(".")
     day_str, month_str = date.split(".")
     day, month = int(day_str), int(month_str)
 
-    point = meteostat.Point(lat, lon)
-    station_id = _nearest_station_id(point)
-    start_year, end_year = _year_range(station_id)
+    if station_id is None:
+        if lat is None or lon is None:
+            raise ValueError("Either station_id, or both lat and lon, must be provided")
+        point = meteostat.Point(lat, lon)
+        station_id = _nearest_station_id(point)
+
+    if start_year is None or end_year is None:
+        auto_start, auto_end = _year_range(station_id)
+        if start_year is None:
+            start_year = auto_start
+        if end_year is None:
+            end_year = auto_end
+
+    # Exclude the current (in-progress) year: meteostat appears to splice in
+    # near-real-time model/forecast data for the current year rather than
+    # purely observed values, which would otherwise contaminate the
+    # absolute max/min (and, to a lesser extent, the climatological mean).
+    current_year = dt.date.today().year
+    years_to_query = [y for y in range(start_year, end_year + 1) if y != current_year]
 
     yearly_results = []
-    for year in range(start_year, end_year + 1):
+    for year in years_to_query:
         result = _daily_temps_for_year(station_id, year, day, month)
         if result is not None:
             yearly_results.append(result)
 
     if not yearly_results:
+        location_desc = f"({lat}, {lon})" if lat is not None else f"station {station_id}"
         raise ValueError(
             f"No hourly data found for {date} in any year ({start_year}-{end_year}) "
-            f"near ({lat}, {lon}) / station {station_id}. Check network access "
+            f"near {location_desc}. Check network access "
             "or try --debug for details."
         )
 
@@ -170,6 +204,9 @@ def get_climatology(lat: float, lon: float, date: str) -> dict:
     tmean = sum(r["tmean"] for r in yearly_results) / n
     n_hourly = sum(1 for r in yearly_results if r["source"] == "hourly")
     n_daily = n - n_hourly
+
+    abs_max_record = max(yearly_results, key=lambda r: r["tmax"])
+    abs_min_record = min(yearly_results, key=lambda r: r["tmin"])
 
     return {
         "date": date,
@@ -184,6 +221,10 @@ def get_climatology(lat: float, lon: float, date: str) -> dict:
         "tmax": round(tmax, 1),
         "tmin": round(tmin, 1),
         "tmean": round(tmean, 1),
+        "abs_max": round(abs_max_record["tmax"], 1),
+        "abs_max_year": abs_max_record["year"],
+        "abs_min": round(abs_min_record["tmin"], 1),
+        "abs_min_year": abs_min_record["year"],
         "years": yearly_results,
     }
 
@@ -195,9 +236,18 @@ def main():
             "across all years available from meteostat, for a given lat/lon."
         )
     )
-    parser.add_argument("--lat", type=float, required=True, help="Latitude")
-    parser.add_argument("--lon", type=float, required=True, help="Longitude")
-    parser.add_argument("--date", required=True, help="Day and month as DD.MM, e.g. 24.06")
+    parser.add_argument("--lat", type=float, help="Latitude (used to find nearest station; ignored if --id is given)")
+    parser.add_argument("--lon", type=float, help="Longitude (used to find nearest station; ignored if --id is given)")
+    parser.add_argument("--id", dest="station_id", help="Meteostat station ID to query directly (skips lat/lon lookup)")
+    parser.add_argument("--date", required=True, help="Day and month as DD.MM or DD.MM. (e.g. 24.06 or 24.06.)")
+    parser.add_argument(
+        "--start-year", type=int, default=None,
+        help="Restrict the climatology to this start year instead of auto-detecting from the station inventory",
+    )
+    parser.add_argument(
+        "--end-year", type=int, default=None,
+        help="Restrict the climatology to this end year instead of auto-detecting from the station inventory",
+    )
     parser.add_argument(
         "--debug",
         action="store_true",
@@ -205,17 +255,28 @@ def main():
     )
     args = parser.parse_args()
 
+    if not args.station_id and (args.lat is None or args.lon is None):
+        parser.error("Provide either --id, or both --lat and --lon")
+
     if args.debug:
         enable_debug_logging()
 
     try:
-        result = get_climatology(args.lat, args.lon, args.date)
+        result = get_climatology(
+            args.date,
+            lat=args.lat,
+            lon=args.lon,
+            station_id=args.station_id,
+            start_year=args.start_year,
+            end_year=args.end_year,
+        )
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
     print(f"Date (day.month): {result['date']}")
-    print(f"Point:            {result['lat']}, {result['lon']}")
+    if result["lat"] is not None:
+        print(f"Point:            {result['lat']}, {result['lon']}")
     print(f"Station:          {result['station_id']}")
     print(f"Years used:       {result['n_years']} (range queried: {result['start_year']}-{result['end_year']})")
     print(f"  from hourly:    {result['n_hourly']}")
@@ -223,6 +284,8 @@ def main():
     print(f"tmax:             {result['tmax']:.1f} °C")
     print(f"tmin:             {result['tmin']:.1f} °C")
     print(f"tmean:            {result['tmean']:.1f} °C")
+    print(f"abs. max:         {result['abs_max']:.1f} °C  (in {result['abs_max_year']})")
+    print(f"abs. min:         {result['abs_min']:.1f} °C  (in {result['abs_min_year']})")
 
 
 if __name__ == "__main__":
