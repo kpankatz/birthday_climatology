@@ -1,87 +1,228 @@
 #!/usr/bin/env python3
 """
-tmax_tmin_tmean.py
+climatology_on_given_day.py
 
-Fetch hourly temperature data for a given lat/lon from meteostat and
-compute tmax, tmin, tmean for a given calendar day (00:00-23:59 UTC).
+For a given calendar day (day.month, e.g. "24.06") and a lat/lon point,
+fetch hourly temperature data for that day across every year available
+in meteostat's database, and compute the climatological tmax, tmin and
+tmean (i.e. the average of each year's daily tmax/tmin/tmean).
 
 Requires: pip install meteostat --break-system-packages
 
 Usage (CLI):
-    python3 tmax_tmin_tmean.py --lat 50.1109 --lon 8.6821 --date 2026-06-01
+    python3 climatology_on_given_day.py --lat 50.1109 --lon 8.6821 --date 24.06
+    python3 climatology_on_given_day.py --lat 50.1109 --lon 8.6821 --date 24.06 --debug
 
 As a module:
-    from tmax_tmin_tmean import get_daily_temps
-    result = get_daily_temps(50.1109, 8.6821, "2026-06-01")
+    from climatology_on_given_day import get_climatology
+    result = get_climatology(50.1109, 8.6821, "24.06")
 """
 
 import argparse
+import calendar
 import datetime as dt
+import logging
 import sys
 
 import meteostat
 
 
-def get_daily_temps(lat: float, lon: float, date: str) -> dict:
+def enable_debug_logging() -> None:
+    """Surface meteostat's internal logger so provider/station fetch failures are visible."""
+    logger = logging.getLogger("meteostat")
+    logger.setLevel(logging.DEBUG)
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("[meteostat] %(levelname)s: %(message)s"))
+    logger.addHandler(handler)
+
+
+def _nearest_station_id(point: meteostat.Point) -> str:
+    """Return the ID of the real station closest to the given point."""
+    nearby = meteostat.stations.nearby(point, limit=1)
+    if nearby.empty:
+        raise ValueError(f"No weather station found near ({point.latitude}, {point.longitude})")
+    return str(nearby.index[0])
+
+
+def _year_range(station_id: str) -> tuple[int, int]:
     """
-    Fetch hourly temperature data for the given point and compute
-    tmax, tmin, tmean for the given calendar day (00:00-23:59 UTC).
+    Auto-detect the first/last year with any data for this station.
+
+    Note: meteostat's inventory covers all granularities (hourly, daily,
+    monthly) combined, so the returned range may be wider than what is
+    actually available at hourly resolution. Years without hourly data
+    are simply skipped during the climatology loop below.
+    """
+    inv = meteostat.stations.inventory(station_id)
+    if inv.start is None or inv.end is None:
+        raise ValueError(f"No inventory data for station {station_id}")
+    return inv.start.year, inv.end.year
+
+
+def _daily_temps_for_year(station_id: str, year: int, day: int, month: int) -> dict | None:
+    """
+    Fetch temps for one specific day.month in one year and aggregate.
+    Tries hourly data first (aggregated to tmax/tmin/tmean); if that
+    returns nothing, falls back to meteostat's precomputed daily
+    tmax/tmin/temp(mean) for the same day. Returns None if neither has data.
+
+    Queries by real station ID, not a Point: meteostat's default
+    file-based providers only serve real stations. Passing a Point
+    creates a virtual "$0001" station that these providers can't find,
+    resulting in spurious 404s for every request.
+    """
+    if month == 2 and day == 29 and not calendar.isleap(year):
+        return None  # skip Feb 29 in non-leap years
+
+    target_day = dt.date(year, month, day)
+
+    # --- attempt 1: hourly data, aggregated ---
+    start = dt.datetime(year, month, day)
+    end = start + dt.timedelta(hours=23, minutes=59)
+
+    ts = meteostat.hourly(station_id, start, end, timezone="UTC")
+    df = ts.fetch()
+
+    if df is not None and not df.empty and "temp" in df.columns:
+        temp = df["temp"].dropna()
+        if not temp.empty:
+            return {
+                "year": year,
+                "tmax": float(temp.max()),
+                "tmin": float(temp.min()),
+                "tmean": float(temp.mean()),
+                "n_hours": int(temp.size),
+                "source": "hourly",
+            }
+
+    # --- attempt 2: precomputed daily data ---
+    ts_daily = meteostat.daily(station_id, target_day, target_day)
+    df_daily = ts_daily.fetch()
+
+    if df_daily is None or df_daily.empty:
+        return None
+
+    row = df_daily.iloc[0]
+    tmax = row.get("tmax")
+    tmin = row.get("tmin")
+    tavg = row.get("temp")  # meteostat's daily "mean" column is named 'temp', not 'tavg'
+
+    # need at least tmax/tmin, or tavg as a last resort for all three
+    if tmax is None or tmin is None or (tmax != tmax) or (tmin != tmin):  # NaN check
+        if tavg is None or tavg != tavg:
+            return None
+        tmax = tmin = tavg
+
+    if tavg is None or tavg != tavg:
+        tavg = (tmax + tmin) / 2
+
+    return {
+        "year": year,
+        "tmax": float(tmax),
+        "tmin": float(tmin),
+        "tmean": float(tavg),
+        "n_hours": 0,
+        "source": "daily",
+    }
+
+
+def get_climatology(lat: float, lon: float, date: str) -> dict:
+    """
+    Compute the climatological tmax/tmin/tmean for a given day.month
+    across all years available for the nearest station.
 
     Parameters
     ----------
     lat, lon : float
         Coordinates of the station / nearest gridpoint.
     date : str
-        Date in 'YYYY-MM-DD' format.
+        Day and month in 'DD.MM' format, e.g. '24.06'.
 
     Returns
     -------
-    dict with keys: date, lat, lon, tmax, tmin, tmean, n_hours
+    dict with keys: date, lat, lon, station_id, start_year, end_year,
+    n_years, tmax, tmin, tmean, years
+    (years -> list of per-year dicts that went into the average)
     """
-    day = dt.datetime.strptime(date, "%Y-%m-%d")
-    start = day
-    end = day + dt.timedelta(hours=23, minutes=59)
+    day_str, month_str = date.split(".")
+    day, month = int(day_str), int(month_str)
 
     point = meteostat.Point(lat, lon)
-    ts = meteostat.hourly(point, start, end, timezone="UTC")
-    df = ts.fetch()
+    station_id = _nearest_station_id(point)
+    start_year, end_year = _year_range(station_id)
 
-    if df.empty or "temp" not in df.columns or df["temp"].dropna().empty:
-        raise ValueError(f"No temperature data available for ({lat}, {lon}) on {date}")
+    yearly_results = []
+    for year in range(start_year, end_year + 1):
+        result = _daily_temps_for_year(station_id, year, day, month)
+        if result is not None:
+            yearly_results.append(result)
 
-    temp = df["temp"].dropna()
+    if not yearly_results:
+        raise ValueError(
+            f"No hourly data found for {date} in any year ({start_year}-{end_year}) "
+            f"near ({lat}, {lon}) / station {station_id}. Check network access "
+            "or try --debug for details."
+        )
+
+    n = len(yearly_results)
+    tmax = sum(r["tmax"] for r in yearly_results) / n
+    tmin = sum(r["tmin"] for r in yearly_results) / n
+    tmean = sum(r["tmean"] for r in yearly_results) / n
+    n_hourly = sum(1 for r in yearly_results if r["source"] == "hourly")
+    n_daily = n - n_hourly
 
     return {
         "date": date,
         "lat": lat,
         "lon": lon,
-        "tmax": round(float(temp.max()), 1),
-        "tmin": round(float(temp.min()), 1),
-        "tmean": round(float(temp.mean()), 1),
-        "n_hours": int(temp.size),
+        "station_id": station_id,
+        "start_year": start_year,
+        "end_year": end_year,
+        "n_years": n,
+        "n_hourly": n_hourly,
+        "n_daily": n_daily,
+        "tmax": round(tmax, 1),
+        "tmin": round(tmin, 1),
+        "tmean": round(tmean, 1),
+        "years": yearly_results,
     }
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Compute tmax/tmin/tmean from meteostat hourly data for a given date and location."
+        description=(
+            "Compute climatological tmax/tmin/tmean for a given day.month "
+            "across all years available from meteostat, for a given lat/lon."
+        )
     )
     parser.add_argument("--lat", type=float, required=True, help="Latitude")
     parser.add_argument("--lon", type=float, required=True, help="Longitude")
-    parser.add_argument("--date", required=True, help="Date in YYYY-MM-DD (calendar day, 00-24 UTC)")
+    parser.add_argument("--date", required=True, help="Day and month as DD.MM, e.g. 24.06")
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Show meteostat's internal log (which providers/stations were tried and why they failed)",
+    )
     args = parser.parse_args()
 
+    if args.debug:
+        enable_debug_logging()
+
     try:
-        result = get_daily_temps(args.lat, args.lon, args.date)
+        result = get_climatology(args.lat, args.lon, args.date)
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    print(f"Date:  {result['date']}")
-    print(f"Point: {result['lat']}, {result['lon']}")
-    print(f"tmax:  {result['tmax']:.1f} °C")
-    print(f"tmin:  {result['tmin']:.1f} °C")
-    print(f"tmean: {result['tmean']:.1f} °C  (n={result['n_hours']} hourly values)")
+    print(f"Date (day.month): {result['date']}")
+    print(f"Point:            {result['lat']}, {result['lon']}")
+    print(f"Station:          {result['station_id']}")
+    print(f"Years used:       {result['n_years']} (range queried: {result['start_year']}-{result['end_year']})")
+    print(f"  from hourly:    {result['n_hourly']}")
+    print(f"  from daily:     {result['n_daily']}")
+    print(f"tmax:             {result['tmax']:.1f} °C")
+    print(f"tmin:             {result['tmin']:.1f} °C")
+    print(f"tmean:            {result['tmean']:.1f} °C")
 
 
 if __name__ == "__main__":
