@@ -1,11 +1,12 @@
  #!/usr/bin/env python3
 """
-climatology_on_given_day.py
+birthday_climatology.py
 
-For a given calendar day (day.month, e.g. "24.06") and a lat/lon point,
-fetch hourly temperature data for that day across every year available
-in meteostat's database, and compute the climatological tmax, tmin and
-tmean (i.e. the average of each year's daily tmax/tmin/tmean).
+For a given calendar day (day.month, e.g. "17.04") and a lat/lon point, or
+station id, fetch hourly temperature data for that day across every year 
+available in meteostat's database, and compute the climatological 
+tmax, tmin and tmean (i.e. the average of each year's daily tmax/tmin/tmean) and
+absolute max and min values across all available years.
 
 Requires: pip install meteostat --break-system-packages
 
@@ -15,7 +16,7 @@ Usage (CLI):
 
 As a module:
     from climatology_on_given_day import get_climatology
-    result = get_climatology(50.1109, 8.6821, "24.06.")
+    result = get_climatology(31.5674, 10.3033, "17.04.")
 """
 
 import argparse

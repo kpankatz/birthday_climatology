@@ -1,0 +1,18 @@
+[project]
+name = "birthday_climatology_kpankatz"
+version = "1.0.0"
+authors = [
+  { name="Klaus Pankatz", email="klaus.pankatz@dwd.de" },
+]
+description = "Program to use weather station time series from meteostat to calculate climatological values for a particular day."
+readme = "README.md"
+requires-python = ">=3.12"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+]
+license = {file = "LICENSE"}
+
+[project.urls]
+Homepage = "https://github.com/"
+Issues = "https://github.com/issues"
